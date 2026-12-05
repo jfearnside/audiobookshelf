@@ -1,0 +1,146 @@
+From fbdfd12e9dcbd6d8730d61f6bf181a73cef186e5 Mon Sep 17 00:00:00 2001
+From: John Fearnside <jfearnside@transperfect.com>
+Date: Sat, 5 Dec 2026 12:46:54 -0700
+Subject: [PATCH] feat: My Books library filter (books tagged req:<username>)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../controls/LibraryFilterSelect.vue          |  5 ++++
+ client/store/user.js                          |  2 +-
+ client/strings/en-us.json                     |  1 +
+ server/utils/queries/libraryFilters.js        |  8 +++++
+ server/utils/requesterTag.js                  | 30 +++++++++++++++++++
+ test/server/utils/requesterTag.test.js        | 19 ++++++++++++
+ 6 files changed, 64 insertions(+), 1 deletion(-)
+ create mode 100644 server/utils/requesterTag.js
+ create mode 100644 test/server/utils/requesterTag.test.js
+
+diff --git a/client/components/controls/LibraryFilterSelect.vue b/client/components/controls/LibraryFilterSelect.vue
+index 4834a1a2..06f32d7c 100644
+--- a/client/components/controls/LibraryFilterSelect.vue
++++ b/client/components/controls/LibraryFilterSelect.vue
+@@ -158,6 +158,11 @@ export default {
+           text: this.$strings.LabelAll,
+           value: 'all'
+         },
++        {
++          text: this.$strings.LabelMyBooks,
++          value: 'mine',
++          sublist: false
++        },
+         {
+           text: this.$strings.LabelGenre,
+           textPlural: this.$strings.LabelGenres,
+diff --git a/client/store/user.js b/client/store/user.js
+index 96e79d12..8dba8769 100644
+--- a/client/store/user.js
++++ b/client/store/user.js
+@@ -95,7 +95,7 @@ export const actions = {
+       if (state.settings.orderBy == 'media.metadata.publishedYear' || state.settings.orderBy == 'progress') {
+         settingsUpdate.orderBy = 'media.metadata.title'
+       }
+-      const invalidFilters = ['series', 'authors', 'narrators', 'publishers', 'publishedDecades', 'languages', 'progress', 'issues', 'ebooks', 'abridged']
++      const invalidFilters = ['series', 'authors', 'narrators', 'publishers', 'publishedDecades', 'languages', 'progress', 'issues', 'ebooks', 'abridged', 'mine']
+       const filterByFirstPart = (state.settings.filterBy || '').split('.').shift()
+       if (invalidFilters.includes(filterByFirstPart)) {
+         settingsUpdate.filterBy = 'all'
+diff --git a/client/strings/en-us.json b/client/strings/en-us.json
+index d9d6325e..24c229ee 100644
+--- a/client/strings/en-us.json
++++ b/client/strings/en-us.json
+@@ -472,6 +472,7 @@
+   "LabelMobileRedirectURIsDescription": "This is a whitelist of valid redirect URIs for mobile apps. The default one is <code>audiobookshelf://oauth</code>, which you can remove or supplement with additional URIs for third-party app integration. Using an asterisk (<code>*</code>) as the sole entry permits any URI.",
+   "LabelMore": "More",
+   "LabelMoreInfo": "More Info",
++  "LabelMyBooks": "My Books",
+   "LabelName": "Name",
+   "LabelNarrator": "Narrator",
+   "LabelNarrators": "Narrators",
+diff --git a/server/utils/queries/libraryFilters.js b/server/utils/queries/libraryFilters.js
+index e8efe8c3..f5b14d49 100644
+--- a/server/utils/queries/libraryFilters.js
++++ b/server/utils/queries/libraryFilters.js
+@@ -1,4 +1,5 @@
+ const Sequelize = require('sequelize')
++const { requesterTag } = require('../requesterTag')
+ const Logger = require('../../Logger')
+ const Database = require('../../Database')
+ const libraryItemsBookFilters = require('./libraryItemsBookFilters')
+@@ -38,6 +39,13 @@ module.exports = {
+       filterValue = group ? this.decode(filterBy.replace(`${group}.`, '')) : null
+     }
+ 
++    // "My Books": items tagged req:<this user> (tags written by ReadMeABook)
++    if (filterGroup === 'mine') {
++      filterGroup = 'tags'
++      // A username that gives no tag matches nothing rather than everything
++      filterValue = requesterTag(user?.username) || '\u0000no-requester-tag'
++    }
++
+     if (mediaType === 'book') {
+       return libraryItemsBookFilters.getFilteredLibraryItems(libraryId, user, filterGroup, filterValue, sortBy, sortDesc, collapseseries, include, limit, offset)
+     } else {
+diff --git a/server/utils/requesterTag.js b/server/utils/requesterTag.js
+new file mode 100644
+index 00000000..0e9eb1c9
+--- /dev/null
++++ b/server/utils/requesterTag.js
+@@ -0,0 +1,30 @@
++/**
++ * "My Books" filter support.
++ *
++ * ReadMeABook (an audiobook request manager) can tag each Audiobookshelf item it
++ * delivers with `req:<username>` for the user who requested it. This turns an
++ * ABS username into the same tag so the "My Books" library filter can show a
++ * user only the books they requested.
++ *
++ * Mirrors ReadMeABook's requesterTag(): NFKD, combining marks dropped, trimmed,
++ * lowercased, whitespace runs to `_`, everything outside [a-z0-9_-] dropped.
++ * A name that leaves no usable tag returns ''.
++ *
++ * @param {string} username
++ * @returns {string}
++ */
++function requesterTag(username) {
++  if (typeof username !== 'string') return ''
++  const suffix = username
++    .normalize('NFKD')
++    .replace(/\p{M}/gu, '')
++    .trim()
++    .toLowerCase()
++    .replace(/\s+/g, '_')
++    .replace(/[^a-z0-9_-]/g, '')
++  if (!/[a-z0-9]/.test(suffix)) return ''
++  if (/\p{L}/u.test(username) && !/[a-z]/.test(suffix)) return ''
++  return `req:${suffix}`
++}
++
++module.exports = { requesterTag }
+diff --git a/test/server/utils/requesterTag.test.js b/test/server/utils/requesterTag.test.js
+new file mode 100644
+index 00000000..180286d2
+--- /dev/null
++++ b/test/server/utils/requesterTag.test.js
+@@ -0,0 +1,19 @@
++const chai = require('chai')
++const expect = chai.expect
++const { requesterTag } = require('../../../server/utils/requesterTag')
++
++describe('requesterTag', () => {
++  it('matches the req:<username> tags ReadMeABook writes', () => {
++    expect(requesterTag('John')).to.equal('req:john')
++    expect(requesterTag('Cecile')).to.equal('req:cecile')
++    expect(requesterTag('John Smith')).to.equal('req:john_smith')
++    expect(requesterTag('José')).to.equal('req:jose')
++    expect(requesterTag('john.smith@example.com')).to.equal('req:johnsmithexamplecom')
++  })
++
++  it('returns an empty string when no usable tag remains', () => {
++    expect(requesterTag('---')).to.equal('')
++    expect(requesterTag('Дочь 1')).to.equal('')
++    expect(requesterTag(undefined)).to.equal('')
++  })
++})
+-- 
+2.54.0 (Apple Git-157)
+
